@@ -9,6 +9,8 @@ import (
 	"testing"
 )
 
+const windows = "windows"
+
 type modeMember struct {
 	name string
 	kind byte
@@ -62,7 +64,7 @@ func checkMode(t *testing.T, path string, want os.FileMode) {
 func TestExtractModes(t *testing.T) {
 	t.Parallel()
 
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == windows {
 		t.Skip("unix file modes")
 	}
 
