@@ -5,10 +5,11 @@ import (
 	"archive/zip"
 	"bytes"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -36,8 +37,13 @@ func TestRecurseZipInZip(t *testing.T) {
 	}
 
 	info, err := os.Stat(filepath.Join(out, "hello.txt"))
-	if err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("nested mode = %v, %v", info, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Windows has no permission bits; Go reports 0666 for a writable file.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("nested mode = %v", info.Mode())
 	}
 }
 
@@ -157,8 +163,9 @@ func TestRecurseSquashRootRelativeOutput(t *testing.T) {
 	}
 }
 
-//nolint:paralleltest // log.SetOutput is process-wide.
 func TestRecurseSquashSkipsPreexisting(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	out := filepath.Join(dir, "out")
 
@@ -171,11 +178,6 @@ func TestRecurseSquashSkipsPreexisting(t *testing.T) {
 	archive := filepath.Join(dir, "dot.tar")
 	writeTar(t, archive, "./inside.zip", zipBytes(t, "hello.txt", []byte("yes")))
 
-	var buf bytes.Buffer
-
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-
 	Extract(&Job{Paths: []string{archive}, Output: out, Recurse: true, SquashRoot: true})
 
 	got, err := os.ReadFile(filepath.Join(out, "hello.txt")) //nolint:gosec
@@ -187,10 +189,75 @@ func TestRecurseSquashSkipsPreexisting(t *testing.T) {
 	if !os.IsNotExist(statErr) {
 		t.Fatal("pre-existing archive was extracted")
 	}
+}
 
-	logged := buf.String()
-	if !bytes.Contains(buf.Bytes(), []byte("Skipping pre-existing")) || !bytes.Contains(buf.Bytes(), []byte("1 nested")) {
-		t.Fatalf("log = %s", logged)
+// A tar lists its folder entries. One that was already on disk can hold
+// archives this job did not write.
+func TestRecurseLeavesArchiveInExistingFolder(t *testing.T) {
+	t.Parallel()
+
+	for _, squash := range []bool{false, true} {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "out")
+		archive := filepath.Join(dir, "bundle.tar")
+
+		mkdir(t, filepath.Join(out, "data"))
+		writeZip(t, filepath.Join(out, "data", "old.zip"), "secret.txt", []byte("nope"))
+		// Two roots, so squash has nothing to move.
+		writeTarFiles(t, archive, []namedFile{
+			{"data/", nil},
+			{"data/new.zip", zipBytes(t, "hello.txt", []byte("yes"))},
+			{"note.txt", []byte("root two")},
+		})
+
+		Extract(&Job{Paths: []string{archive}, Output: out, Recurse: true, SquashRoot: squash})
+
+		got, err := os.ReadFile(filepath.Join(out, "data", "hello.txt")) //nolint:gosec
+		if err != nil || string(got) != "yes" {
+			t.Errorf("squash %v: new archive = %q, %v", squash, got, err)
+		}
+
+		_, err = os.Stat(filepath.Join(out, "data", "secret.txt"))
+		if !os.IsNotExist(err) {
+			t.Errorf("squash %v: archive already in the folder was extracted", squash)
+		}
+	}
+}
+
+// Squash returns the folders it moved, not the files in them.
+func TestRecurseSquashSearchesMovedFolder(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out")
+	outer := filepath.Join(dir, "outer.zip")
+	writeZip(t, outer, "root/sub/inner.zip", zipBytes(t, "hello.txt", []byte("moved")))
+
+	Extract(&Job{Paths: []string{outer}, Output: out, Recurse: true, SquashRoot: true})
+
+	got, err := os.ReadFile(filepath.Join(out, "sub", "hello.txt")) //nolint:gosec
+	if err != nil || string(got) != "moved" {
+		t.Fatalf("archive in a moved folder = %q, %v", got, err)
+	}
+}
+
+// Squash moves everything in the root folder, including what was there before.
+func TestRecurseSquashIntoExistingRoot(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out")
+	outer := filepath.Join(dir, "outer.zip")
+
+	mkdir(t, filepath.Join(out, "root"))
+	writeZip(t, filepath.Join(out, "root", "old.zip"), "secret.txt", []byte("nope"))
+	writeZip(t, outer, "root/inner.zip", zipBytes(t, "hello.txt", []byte("yes")))
+
+	Extract(&Job{Paths: []string{outer}, Output: out, Recurse: true, SquashRoot: true})
+
+	_, err := os.Stat(filepath.Join(out, "secret.txt"))
+	if !os.IsNotExist(err) {
+		t.Fatal("archive that was already in the root folder was extracted")
 	}
 }
 
@@ -226,6 +293,22 @@ func TestNestedArchiveNameRules(t *testing.T) {
 
 	if slices.Contains(got, zipName) || slices.Contains(got, "vol.part2.rar") {
 		t.Fatalf("exclude/skip = %v", got)
+	}
+}
+
+func TestNestedArchivesSkipInMovedFolder(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	mkdir(t, filepath.Join(dir, "sub"))
+	writeFile(t, filepath.Join(dir, "sub", "copied.zip"), "x")
+	writeFile(t, filepath.Join(dir, "sub", "new.zip"), "x")
+
+	job := &Job{SquashRoot: true}
+	got := baseNames(job.nestedArchives(dir, []string{"sub"}, []string{"sub/copied.zip"}, nil))
+
+	if !sameNames(got, []string{"new.zip"}) {
+		t.Fatalf("names = %v", got)
 	}
 }
 
@@ -300,7 +383,22 @@ func writeZipTo(t *testing.T, file io.Writer, files []namedFile) {
 	}
 }
 
+func mkdir(t *testing.T, path string) {
+	t.Helper()
+
+	err := os.MkdirAll(path, 0o750)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func writeTar(t *testing.T, path, name string, body []byte) {
+	t.Helper()
+	writeTarFiles(t, path, []namedFile{{name, body}})
+}
+
+// writeTarFiles writes a name that ends in a slash as a folder.
+func writeTarFiles(t *testing.T, path string, files []namedFile) {
 	t.Helper()
 
 	file, err := os.Create(path) //nolint:gosec
@@ -310,19 +408,21 @@ func writeTar(t *testing.T, path, name string, body []byte) {
 
 	writer := tar.NewWriter(file)
 
-	err = writer.WriteHeader(&tar.Header{
-		Name:     name,
-		Mode:     0o644,
-		Size:     int64(len(body)),
-		Typeflag: tar.TypeReg,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	for _, item := range files {
+		header := &tar.Header{Name: item.name, Mode: 0o644, Size: int64(len(item.body)), Typeflag: tar.TypeReg}
+		if strings.HasSuffix(item.name, "/") {
+			header.Mode, header.Typeflag = 0o755, tar.TypeDir
+		}
 
-	_, err = writer.Write(body)
-	if err != nil {
-		t.Fatal(err)
+		err = writer.WriteHeader(header)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = writer.Write(item.body)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	err = writer.Close()

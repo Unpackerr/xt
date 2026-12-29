@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,8 +30,15 @@ type nestedStats struct {
 // extractNested extracts archives that the first pass wrote. It runs once:
 // an archive packed inside one of those stays packed. A failure is logged
 // and the rest of the pass continues. Nested archives are not deleted.
-func (j *Job) extractNested(output string, written, skip []string, preexisting map[string]struct{}) nestedStats {
-	archives := j.nestedArchives(output, written, skip, preexisting)
+func (j *Job) extractNested(output string, written, skip []string, before []os.FileInfo) nestedStats {
+	if name := mergedFolder(output, before); name != "" {
+		log.Printf("==> Not extracting nested archives: squash moved files that were already in %s",
+			filepath.Join(output, name))
+
+		return nestedStats{}
+	}
+
+	archives := j.nestedArchives(output, written, skip, before)
 	stats := nestedStats{archives: len(archives)}
 
 	for idx, archive := range archives {
@@ -77,22 +85,44 @@ func (j *Job) extractNestedArchive(archive string) (uint64, int, time.Duration, 
 	return size, len(files), time.Since(start), nil
 }
 
-// preexistingNames is the output folder's top-level names before an extract.
-// xtractr v0.8 and v0.9 can return every name in that folder when a tar's
-// members start with "./" and squash is on. Those names are skipped so a
-// second pass does not extract archives the job did not just write.
-func preexistingNames(dir string) map[string]struct{} {
+// foldersIn is the folders directly in the output folder before an extract.
+// Squash returns the folders it moved and not the files in them, so those have
+// to be searched. A folder that was already there is not: the files written to
+// it are in the list by name, and the rest are not from this job.
+func foldersIn(dir string) []os.FileInfo {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return map[string]struct{}{}
+		return nil // Usually not created yet.
 	}
 
-	names := make(map[string]struct{}, len(entries))
+	var folders []os.FileInfo
+
 	for _, entry := range entries {
-		names[entry.Name()] = struct{}{}
+		if !entry.IsDir() {
+			continue
+		}
+
+		info, err := entry.Info()
+		if err == nil {
+			folders = append(folders, info)
+		}
 	}
 
-	return names
+	return folders
+}
+
+// mergedFolder is the folder squash emptied into the output folder, when that
+// folder was there before the extract. Squash moves everything in it, and the
+// list does not say which files are new.
+func mergedFolder(output string, before []os.FileInfo) string {
+	for _, folder := range before {
+		_, err := os.Lstat(filepath.Join(output, folder.Name()))
+		if os.IsNotExist(err) {
+			return folder.Name()
+		}
+	}
+
+	return ""
 }
 
 func (j *Job) suffixExcludes() xtractr.Exclude {
@@ -104,75 +134,41 @@ func (j *Job) suffixExcludes() xtractr.Exclude {
 }
 
 // nestedArchives resolves the extract's file list the way the library writes
-// paths, then keeps the names a folder search would keep. A directory in the
-// list (squash moved a folder) is searched. The output folder itself is not.
-func (j *Job) nestedArchives(output string, written, skip []string, preexisting map[string]struct{}) []string {
+// paths, then keeps the names a folder search would keep. A folder in the list
+// is searched only when squash moved it there. See foldersIn.
+func (j *Job) nestedArchives(output string, written, skip []string, before []os.FileInfo) []string {
 	exclude := j.suffixExcludes()
-	skipped := resolveSet(output, skip)
 	siblings := map[string][]string{}
-	seen := map[string]struct{}{}
-
+	// Skipped paths start out as seen, so a folder search leaves them too.
+	seen := resolveSet(output, skip)
 	found := make([]string, 0, len(written))
 
 	for _, name := range written {
-		found = append(found, j.nestedFrom(output, name, exclude, skipped, preexisting, siblings, seen)...)
+		path := resolveWritten(output, name)
+
+		info, err := os.Lstat(path)
+		if err != nil {
+			continue
+		}
+
+		if !info.IsDir() {
+			if j.wantArchive(path, info, exclude, siblings, seen) {
+				found = append(found, path)
+			}
+
+			continue
+		}
+
+		if j.SquashRoot && filepath.Dir(path) == filepath.Clean(output) && !containsFile(before, info) {
+			found = append(found, j.archivesUnder(path, exclude, siblings, seen)...)
+		}
 	}
 
 	return found
 }
 
-func (j *Job) nestedFrom(
-	output, name string,
-	exclude xtractr.Exclude,
-	skip, preexisting map[string]struct{},
-	siblings map[string][]string,
-	seen map[string]struct{},
-) []string {
-	path := resolveWritten(output, name)
-	if path == "" || filepath.Clean(path) == filepath.Clean(output) {
-		return nil
-	}
-
-	if _, found := skip[path]; found {
-		return nil
-	}
-
-	if top, ok := topName(output, path); ok && j.alreadyThere(top, preexisting) {
-		log.Printf("==> Skipping pre-existing output entry: %s", path)
-
-		return nil
-	}
-
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil
-	}
-
-	if info.IsDir() {
-		return j.archivesUnder(path, exclude, siblings, seen)
-	}
-
-	if !j.wantArchive(path, info, exclude, siblings) {
-		return nil
-	}
-
-	if _, found := seen[path]; found {
-		return nil
-	}
-
-	seen[path] = struct{}{}
-
-	return []string{path}
-}
-
-func (j *Job) alreadyThere(top string, preexisting map[string]struct{}) bool {
-	if !j.SquashRoot || preexisting == nil {
-		return false
-	}
-
-	_, found := preexisting[top]
-
-	return found
+func containsFile(list []os.FileInfo, info os.FileInfo) bool {
+	return slices.ContainsFunc(list, func(item os.FileInfo) bool { return os.SameFile(item, info) })
 }
 
 func (j *Job) archivesUnder(
@@ -197,16 +193,9 @@ func (j *Job) archivesUnder(
 			return fmt.Errorf("stat %s: %w", path, infoErr)
 		}
 
-		if !j.wantArchive(path, info, exclude, siblings) {
-			return nil
+		if j.wantArchive(path, info, exclude, siblings, seen) {
+			found = append(found, path)
 		}
-
-		if _, ok := seen[path]; ok {
-			return nil
-		}
-
-		seen[path] = struct{}{}
-		found = append(found, path)
 
 		return nil
 	})
@@ -217,10 +206,19 @@ func (j *Job) archivesUnder(
 	return found
 }
 
-func (j *Job) wantArchive(path string, info os.FileInfo, exclude xtractr.Exclude, siblings map[string][]string) bool {
-	if !info.Mode().IsRegular() {
+// wantArchive reports whether path is an archive to extract. It is true once per path.
+func (j *Job) wantArchive(
+	path string,
+	info os.FileInfo,
+	exclude xtractr.Exclude,
+	siblings map[string][]string,
+	seen map[string]struct{},
+) bool {
+	if _, found := seen[path]; found || !info.Mode().IsRegular() {
 		return false
 	}
+
+	seen[path] = struct{}{}
 
 	name := strings.ToLower(info.Name())
 	if name == "" || name[0] == '.' || exclude.Has(name) {
@@ -293,24 +291,6 @@ func resolveWritten(output, path string) string {
 	}
 
 	return filepath.Clean(filepath.Join(output, cleaned))
-}
-
-func topName(output, path string) (string, bool) {
-	if !withinDir(output, path) || filepath.Clean(path) == filepath.Clean(output) {
-		return "", false
-	}
-
-	rel, err := filepath.Rel(output, path)
-	if err != nil || rel == "." || rel == "" {
-		return "", false
-	}
-
-	top, _, _ := strings.Cut(rel, string(filepath.Separator))
-	if top == "" || top == "." || top == ".." {
-		return "", false
-	}
-
-	return top, true
 }
 
 func withinDir(base, target string) bool {

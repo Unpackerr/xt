@@ -144,10 +144,10 @@ func (j *Job) processArchive(folder, archive string) (string, uint64, []string, 
 
 	file.OutputDir = absOutput
 
-	// Read once, and only when both flags are set. See preexistingNames.
-	var preexisting map[string]struct{}
+	// Only squash returns folders that have to be searched. See foldersIn.
+	var before []os.FileInfo
 	if j.Recurse && j.SquashRoot {
-		preexisting = preexistingNames(file.OutputDir)
+		before = foldersIn(file.OutputDir)
 	}
 
 	start := time.Now()
@@ -159,7 +159,7 @@ func (j *Job) processArchive(folder, archive string) (string, uint64, []string, 
 
 	var nested nestedStats
 	if j.Recurse {
-		nested = j.extractNested(file.OutputDir, files, file.SkipOnRecursion, preexisting)
+		nested = j.extractNested(file.OutputDir, files, file.SkipOnRecursion, before)
 	}
 
 	return file.OutputDir, size, files, time.Since(start), nested, nil
