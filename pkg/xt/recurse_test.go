@@ -42,7 +42,7 @@ func TestRecurseZipInZip(t *testing.T) {
 	}
 
 	// Windows has no permission bits; Go reports 0666 for a writable file.
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+	if runtime.GOOS != windows && info.Mode().Perm() != 0o600 {
 		t.Fatalf("nested mode = %v", info.Mode())
 	}
 }
@@ -330,7 +330,7 @@ func TestRecurseSkipsDotFolders(t *testing.T) {
 func TestRecurseAbsoluteTarName(t *testing.T) {
 	t.Parallel()
 
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == windows {
 		t.Skip("a drive letter is not a valid folder name")
 	}
 

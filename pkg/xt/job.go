@@ -45,15 +45,13 @@ func ParseJobs(jobFiles []string) ([]*Job, error) {
 }
 
 func (j *Job) String() string {
-	j.fixModes()
-
 	sSfx := ""
 	if len(j.Paths) > 1 {
 		sSfx = "s"
 	}
 
-	return fmt.Sprintf("%d path%s, f/d-mode:%s/%s, min/max-depth: %d/%d, preserve/squash/recurse: %v/%v/%v output: %s",
-		len(j.Paths), sSfx, j.FileMode, j.DirMode, j.MinDepth, j.MaxDepth,
+	return fmt.Sprintf("%d path%s, f/d-mode:%s, min/max-depth: %d/%d, preserve/squash/recurse: %v/%v/%v output: %s",
+		len(j.Paths), sSfx, j.modes(), j.MinDepth, j.MaxDepth,
 		j.Preserve, j.SquashRoot, j.Recurse, j.Output)
 }
 
@@ -69,17 +67,26 @@ func (j *Job) Printf(format string, vars ...any) {
 	log.Printf(format, vars...)
 }
 
-func (j *Job) fixModes() {
-	const (
-		defaultFileMode = 0o644
-		defaultDirMode  = 0o755
-	)
+// archiveModes is true when the job sets no modes, so the archive's are used.
+// Setting either one turns this off, and xtractr has a default for the other.
+func (j *Job) archiveModes() bool {
+	return j.FileMode == 0 && j.DirMode == 0
+}
 
-	if j.DirMode == 0 {
-		j.DirMode = defaultDirMode
+// modes describes the file and folder permissions for the log.
+func (j *Job) modes() string {
+	if j.archiveModes() {
+		return "from archive"
 	}
 
-	if j.FileMode == 0 {
-		j.FileMode = defaultFileMode
+	file, dir := j.FileMode, j.DirMode
+	if file == 0 {
+		file = xtractr.DefaultFileMode
 	}
+
+	if dir == 0 {
+		dir = xtractr.DefaultDirMode
+	}
+
+	return file.String() + "/" + dir.String()
 }

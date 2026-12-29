@@ -92,13 +92,14 @@ func replaced(path string, info os.FileInfo) bool {
 // with the job's passwords, modes, and squash setting.
 func (j *Job) extractNestedArchive(archive string) (uint64, int, time.Duration, error) {
 	file := &xtractr.XFile{
-		FilePath:   archive,
-		OutputDir:  filepath.Dir(archive),
-		FileMode:   j.FileMode.Mode(),
-		DirMode:    j.DirMode.Mode(),
-		Passwords:  j.Passwords,
-		SquashRoot: j.SquashRoot,
-		Updates:    j.progress,
+		FilePath:     archive,
+		OutputDir:    filepath.Dir(archive),
+		FileMode:     j.FileMode.Mode(),
+		DirMode:      j.DirMode.Mode(),
+		PreserveMode: j.archiveModes(),
+		Passwords:    j.Passwords,
+		SquashRoot:   j.SquashRoot,
+		Updates:      j.progress,
 	}
 	file.SetLogger(j)
 

@@ -21,8 +21,6 @@ func Extract(job *Job) {
 		log.Println("==> No archives found in:", job.Paths)
 	}
 
-	job.fixModes()
-
 	total := archives.Count()
 
 	stopProgress := job.setupProgress(total)
@@ -113,13 +111,14 @@ func (j *Job) setupProgress(total int) func() {
 
 func (j *Job) processArchive(folder, archive string) (string, uint64, []string, time.Duration, nestedStats, error) {
 	file := &xtractr.XFile{
-		FilePath:   archive,           // Path to archive being extracted.
-		OutputDir:  j.Output,          // Folder to extract archive into.
-		FileMode:   j.FileMode.Mode(), // Write files with this mode.
-		DirMode:    j.DirMode.Mode(),  // Write folders with this mode.
-		Passwords:  j.Passwords,       // (RAR/7zip) Archive password(s).
-		SquashRoot: j.SquashRoot,      // Remove single root folder?
-		Updates:    j.progress,
+		FilePath:     archive,           // Path to archive being extracted.
+		OutputDir:    j.Output,          // Folder to extract archive into.
+		FileMode:     j.FileMode.Mode(), // Write files with this mode.
+		DirMode:      j.DirMode.Mode(),  // Write folders with this mode.
+		PreserveMode: j.archiveModes(),  // Or with the archive's.
+		Passwords:    j.Passwords,       // (RAR/7zip) Archive password(s).
+		SquashRoot:   j.SquashRoot,      // Remove single root folder?
+		Updates:      j.progress,
 	}
 	file.SetLogger(j)
 

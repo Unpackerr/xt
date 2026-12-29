@@ -56,27 +56,26 @@ func TestParseJobsMissingFile(t *testing.T) {
 	}
 }
 
-func TestFixModesAndString(t *testing.T) {
+func TestModesAndString(t *testing.T) {
 	t.Parallel()
 
 	job := &Job{Paths: []string{"a"}, Output: "/out"}
-	job.fixModes()
-
-	if job.FileMode.Mode() != 0o644 {
-		t.Fatalf("FileMode = %o", job.FileMode.Mode())
+	if got := job.String(); !job.archiveModes() || !strings.Contains(got, "f/d-mode:from archive,") {
+		t.Fatalf("String = %q", got)
 	}
 
-	if job.DirMode.Mode() != 0o755 {
-		t.Fatalf("DirMode = %o", job.DirMode.Mode())
+	job.FileMode = 0o600
+	if got := job.String(); job.archiveModes() || !strings.Contains(got, "f/d-mode:0600/0755,") {
+		t.Fatalf("String = %q", got)
+	}
+
+	job.FileMode, job.DirMode = 0, 0o700
+	if got := job.String(); job.archiveModes() || !strings.Contains(got, "f/d-mode:0644/0700,") {
+		t.Fatalf("String = %q", got)
 	}
 
 	job.FileMode = 0o600
 	job.DirMode = 0o700
-	job.fixModes()
-
-	if job.FileMode.Mode() != 0o600 || job.DirMode.Mode() != 0o700 {
-		t.Fatal("fixModes overwrote non-zero modes")
-	}
 
 	got := job.String()
 	if !strings.Contains(got, "1 path,") || !strings.Contains(got, "f/d-mode:0600/0700") {
