@@ -7,7 +7,7 @@ require (
 	golang.org/x/term v0.49.0
 	golift.io/cnfgfile v0.1.0
 	golift.io/version v0.0.2
-	golift.io/xtractr v0.11.1-0.20261229083650-be4016dfcead
+	golift.io/xtractr v0.12.0
 )
 
 require (
