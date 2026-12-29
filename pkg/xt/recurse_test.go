@@ -261,6 +261,115 @@ func TestRecurseSquashIntoExistingRoot(t *testing.T) {
 	}
 }
 
+// The root folder holds a folder with its own name, which takes its place.
+func TestRecurseSquashReplacesExistingRoot(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out")
+	outer := filepath.Join(dir, "outer.zip")
+
+	mkdir(t, filepath.Join(out, "root"))
+	writeZip(t, filepath.Join(out, "root", "old.zip"), "secret.txt", []byte("nope"))
+	writeZip(t, outer, "root/root/inner.zip", zipBytes(t, "hello.txt", []byte("yes")))
+
+	Extract(&Job{Paths: []string{outer}, Output: out, Recurse: true, SquashRoot: true})
+
+	wantFile(t, filepath.Join(out, "old.zip"), true) // squash moved it.
+	wantFile(t, filepath.Join(out, "secret.txt"), false)
+}
+
+func TestRecurseSkipsReplacedArchive(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out")
+	outer := filepath.Join(dir, "outer.zip")
+	third := zipBytes(t, "third.txt", []byte("third level"))
+
+	writeZipFiles(t, outer, []namedFile{
+		{"a.zip", zipBytes(t, "b.zip", third)},
+		{"b.zip", zipBytes(t, "second.txt", []byte("2"))},
+		{"c.zip", zipBytes(t, "hello.txt", []byte("yes"))},
+	})
+
+	Extract(&Job{Paths: []string{outer}, Output: out, Recurse: true})
+
+	wantFile(t, filepath.Join(out, "third.txt"), false)
+	wantFile(t, filepath.Join(out, "hello.txt"), true)
+}
+
+func TestRecurseSkipsDotFolders(t *testing.T) {
+	t.Parallel()
+
+	for _, squash := range []bool{false, true} {
+		// The output folder's own path does not count.
+		dir := filepath.Join(t.TempDir(), ".cache")
+		out := filepath.Join(dir, "out")
+		outer := filepath.Join(dir, "outer.zip")
+
+		mkdir(t, dir)
+		writeZipFiles(t, outer, []namedFile{
+			{"root/.hidden/sub/inner.zip", zipBytes(t, "secret.txt", []byte("nope"))},
+			{"root/sub/inner.zip", zipBytes(t, "hello.txt", []byte("yes"))},
+		})
+
+		Extract(&Job{Paths: []string{outer}, Output: out, Recurse: true, SquashRoot: squash})
+
+		root := out
+		if !squash {
+			root = filepath.Join(out, "root")
+		}
+
+		wantFile(t, filepath.Join(root, ".hidden", "sub", "secret.txt"), false)
+		wantFile(t, filepath.Join(root, "sub", "hello.txt"), true)
+	}
+}
+
+// A tar can name its members with the output folder's own path.
+func TestRecurseAbsoluteTarName(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("a drive letter is not a valid folder name")
+	}
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out")
+	old := filepath.Join(out, "same.zip")
+	archive := filepath.Join(dir, "bundle.tar")
+
+	mkdir(t, out)
+	writeZip(t, old, "secret.txt", []byte("nope"))
+	writeTar(t, archive, old, zipBytes(t, "hello.txt", []byte("yes")))
+
+	Extract(&Job{Paths: []string{archive}, Output: out, Recurse: true})
+
+	wantFile(t, filepath.Join(out, "secret.txt"), false)
+	wantFile(t, filepath.Join(out, out, "hello.txt"), true)
+}
+
+func TestNestedArchiveDiscImage(t *testing.T) {
+	t.Parallel()
+
+	const (
+		isoSignature = 0x8001
+		sector       = 2048
+	)
+
+	dir := t.TempDir()
+	disc := make([]byte, isoSignature+sector)
+	copy(disc[isoSignature:], "CD001")
+
+	writeFile(t, filepath.Join(dir, "disc.img"), string(disc))
+	writeFile(t, filepath.Join(dir, "raw.img"), "a raw disk")
+
+	got := baseNames((&Job{}).nestedArchives(dir, []string{"disc.img", "raw.img"}, nil, nil))
+	if !sameNames(got, []string{"disc.img"}) {
+		t.Fatalf("names = %v", got)
+	}
+}
+
 func TestNestedArchiveNameRules(t *testing.T) {
 	t.Parallel()
 
@@ -380,6 +489,15 @@ func writeZipTo(t *testing.T, file io.Writer, files []namedFile) {
 	err := writer.Close()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func wantFile(t *testing.T, path string, want bool) {
+	t.Helper()
+
+	_, err := os.Stat(path)
+	if (err == nil) != want {
+		t.Errorf("%s: exists = %v, want %v", path, err == nil, want)
 	}
 }
 

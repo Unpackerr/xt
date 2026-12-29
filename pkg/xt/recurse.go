@@ -39,9 +39,18 @@ func (j *Job) extractNested(output string, written, skip []string, before []os.F
 	}
 
 	archives := j.nestedArchives(output, written, skip, before)
-	stats := nestedStats{archives: len(archives)}
+	queued := statAll(archives)
+	stats := nestedStats{}
 
 	for idx, archive := range archives {
+		// One nested archive can hold a file with the name of another. What is
+		// there now came from the second pass, and there is no third.
+		if replaced(archive, queued[idx]) {
+			log.Printf("==> Not extracting %s: another nested archive replaced it", archive)
+
+			continue
+		}
+
 		log.Printf("==> Extracting nested archive (%d/%d): %s", idx+1, len(archives), archive)
 
 		size, count, duration, err := j.extractNestedArchive(archive)
@@ -54,11 +63,29 @@ func (j *Job) extractNested(output string, written, skip []string, before []os.F
 		log.Printf("==> Extracted Archive %s to %s in %v: bytes: %d, files: %d",
 			archive, filepath.Dir(archive), duration.Round(time.Millisecond), size, count)
 
+		stats.archives++
 		stats.size += size
 		stats.files += count
 	}
 
 	return stats
+}
+
+func statAll(paths []string) []os.FileInfo {
+	infos := make([]os.FileInfo, len(paths))
+	for idx, path := range paths {
+		infos[idx], _ = os.Lstat(path) // nil when it is gone.
+	}
+
+	return infos
+}
+
+// replaced reports whether path changed since info. An extract writes into the
+// file that is there, so it is still the same file and only the contents differ.
+func replaced(path string, info os.FileInfo) bool {
+	now, err := os.Lstat(path)
+
+	return err != nil || info == nil || now.Size() != info.Size() || !now.ModTime().Equal(info.ModTime())
 }
 
 // extractNestedArchive extracts one archive into the folder it is already in,
@@ -105,6 +132,9 @@ func foldersIn(dir string) []os.FileInfo {
 
 		info, err := entry.Info()
 		if err == nil {
+			// Windows looks up the file ID on the first comparison, by name. Do
+			// that now, before squash can put another folder there.
+			_ = os.SameFile(info, info)
 			folders = append(folders, info)
 		}
 	}
@@ -114,11 +144,12 @@ func foldersIn(dir string) []os.FileInfo {
 
 // mergedFolder is the folder squash emptied into the output folder, when that
 // folder was there before the extract. Squash moves everything in it, and the
-// list does not say which files are new.
+// list does not say which files are new. A folder inside it can have the same
+// name and take its place, so the name being there is not enough.
 func mergedFolder(output string, before []os.FileInfo) string {
 	for _, folder := range before {
-		_, err := os.Lstat(filepath.Join(output, folder.Name()))
-		if os.IsNotExist(err) {
+		info, err := os.Lstat(filepath.Join(output, folder.Name()))
+		if os.IsNotExist(err) || (err == nil && !os.SameFile(folder, info)) {
 			return folder.Name()
 		}
 	}
@@ -165,7 +196,19 @@ func (j *Job) nestedArchives(output string, written, skip []string, before []os.
 		}
 	}
 
-	return found
+	// A folder search does not go into dot folders.
+	return slices.DeleteFunc(found, func(path string) bool { return inDotFolder(output, path) })
+}
+
+func inDotFolder(output, path string) bool {
+	rel, err := filepath.Rel(output, filepath.Dir(path))
+	if err != nil || rel == "." {
+		return false
+	}
+
+	return slices.ContainsFunc(strings.Split(rel, string(filepath.Separator)), func(name string) bool {
+		return strings.HasPrefix(name, ".")
+	})
 }
 
 func containsFile(list []os.FileInfo, info os.FileInfo) bool {
@@ -226,11 +269,19 @@ func (j *Job) wantArchive(
 		return false
 	}
 
+	return firstArchive(path, name, siblings)
+}
+
+// firstArchive applies the folder search's rules for a name in lower case.
+func firstArchive(path, name string, siblings map[string][]string) bool {
 	switch {
 	case strings.HasSuffix(name, ".rar"):
 		return !rarHasParts.MatchString(name) || rarPartOne.MatchString(name)
 	case strings.HasSuffix(name, ".r00"):
 		return !hasSiblingRar(filepath.Dir(path), name, siblings)
+	case strings.HasSuffix(name, ".img"):
+		// Raw disk images use this name too. The search reads the signature.
+		return len(xtractr.FindCompressedFiles(xtractr.Filter{Path: path})) > 0
 	default:
 		return xtractr.IsArchiveFile(name)
 	}
@@ -280,18 +331,24 @@ func resolveSet(output string, paths []string) map[string]struct{} {
 
 // resolveWritten matches the library: an absolute path already inside output
 // is the file that was written. Anything else is a tar member name, joined
-// onto the output folder.
+// onto the output folder. A tar member name can also be an absolute path inside
+// output, and then the joined path is the one that exists.
 func resolveWritten(output, path string) string {
 	if path == "" {
 		return ""
 	}
 
 	cleaned := filepath.Clean(filepath.FromSlash(path))
+	joined := filepath.Join(output, cleaned)
+
 	if filepath.IsAbs(cleaned) && withinDir(output, cleaned) {
-		return cleaned
+		_, err := os.Lstat(joined)
+		if err != nil {
+			return cleaned
+		}
 	}
 
-	return filepath.Clean(filepath.Join(output, cleaned))
+	return joined
 }
 
 func withinDir(base, target string) bool {
